@@ -1,2 +1,5 @@
 # deerflow-extension-render-sandbox
-Run DeerFlow sandbox workloads in Render Sandboxes
+
+A DeerFlow extension starter. Implement contributions in `deerflow_extension_render_sandbox:install`.
+
+Run `python -m pytest tests -q` in a DeerFlow test environment with this checkout on the Python path.
