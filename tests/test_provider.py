@@ -11,6 +11,7 @@ import asyncio
 import subprocess
 import sys
 import threading
+import time
 
 import pytest
 from conftest import OPTIONS, USE
@@ -21,6 +22,7 @@ from render.sandbox import SandboxNotRunningError
 
 from deerflow_extension_render_sandbox import install
 from deerflow_extension_render_sandbox import provider as provider_module
+from deerflow_extension_render_sandbox.provider import RenderSandboxProvider
 
 # ── packaging and configuration ─────────────────────────────────────────
 
@@ -154,6 +156,29 @@ def test_failed_termination_is_retried(api, make_provider):
         provider.shutdown()
     api.intercept = lambda request: None
     provider.shutdown()
+    assert api.terminated == ["sbx-1"]
+
+
+def test_failed_termination_is_retried_without_an_idle_timeout(api, make_provider, monkeypatch):
+    monkeypatch.setattr(RenderSandboxProvider, "IDLE_CHECK_INTERVAL", 0.05)
+    provider = make_provider(replicas=1, idle_timeout=0)
+    provider.release(provider.acquire("a", user_id="u"))
+    refused = threading.Event()
+
+    def refuse_once(request):
+        if request.url.path.endswith("/terminate") and not refused.is_set():
+            refused.set()
+            return api.error(503, "unavailable")
+        return None
+
+    api.intercept = refuse_once
+    provider.release(provider.acquire("b", user_id="u"))
+    deadline = time.monotonic() + 5
+    while not api.terminated and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert refused.is_set()
+    # Only the failed termination is retried; the warm sandbox never expires.
+    time.sleep(0.2)
     assert api.terminated == ["sbx-1"]
 
 

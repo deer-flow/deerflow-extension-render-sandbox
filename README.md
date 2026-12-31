@@ -59,7 +59,10 @@ coreutils `timeout`. A timed-out command keeps its partial output and reports
 (`setsid cmd &`) can hold the stream open, so the adapter also stops reading 30
 seconds after the timeout and its kill grace. Commands are never retried,
 because they may not be idempotent. Commands that DeerFlow runs without a
-timeout have no such bound.
+timeout have no such bound. The adapter's own scripts, such as searches and
+download staging, fail after 120 seconds.
+
+**Custom images.** An image needs bash, coreutils, `find` and GNU grep.
 
 **Files.** Downloads are capped inside the sandbox before they are copied out.
 Appends are concatenated inside the sandbox.

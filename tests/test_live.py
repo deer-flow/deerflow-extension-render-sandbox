@@ -29,5 +29,10 @@ def test_real_sandbox(make_provider):
     assert f"{ROOT}/workspace/a.txt" in box.list_dir(f"{ROOT}/workspace")
     assert box.glob(ROOT, "**/*.txt")[0] == [f"{ROOT}/workspace/a.txt"]
     assert [m.line_number for m in box.grep(f"{ROOT}/workspace", "two")[0]] == [2]
+    # The sandbox-side filters keep unrelated files out of the result cap.
+    box.execute_command(f"mkdir {ROOT}/many && cd {ROOT}/many && for i in $(seq 200); do echo needle > $i.js; done")
+    box.write_file(f"{ROOT}/outputs/report:2026.md", "needle\n")
+    assert box.glob(ROOT, "**/*.md", max_results=1) == ([f"{ROOT}/outputs/report:2026.md"], False)
+    assert [(m.path, m.line_number) for m in box.grep(ROOT, "needle", glob="*.md", max_results=1)[0]] == [(f"{ROOT}/outputs/report:2026.md", 1)]
     provider.release(sid)
     assert provider.acquire("live-thread", user_id="live-user") == sid

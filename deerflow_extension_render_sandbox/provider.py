@@ -179,16 +179,15 @@ class RenderSandboxProvider(WarmPoolLifecycleMixin[RenderSandbox], SandboxProvid
     def _sandbox_name(cls, sandbox_id: str) -> str:
         return f"{_SANDBOX_NAME_PREFIX}{sandbox_id}"
 
-    def _start_idle_checker(self) -> None:
-        """Start idle cleanup when enabled; idle_timeout=0 keeps it disabled."""
-        if self._config["idle_timeout"] <= 0:
-            return
-        super()._start_idle_checker()
-
     def _active_count_locked(self) -> int:
         return len(self._sandboxes) + len(self._pending_closes)
 
     def _cleanup_idle_resources(self, idle_timeout: float) -> None:
+        """Retry failed terminations, then expire idle warm sandboxes.
+
+        The checker also runs with ``idle_timeout: 0``. The mixin then expires
+        nothing, but a sandbox whose termination failed is still billed.
+        """
         self._retry_pending_closes()
         super()._cleanup_idle_resources(idle_timeout)
 

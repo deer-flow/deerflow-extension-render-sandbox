@@ -34,6 +34,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Any
 
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
@@ -44,7 +45,16 @@ from deerflow.sandbox.read_file_contract import split_file_lines
 from deerflow.sandbox.remote_list_dir import parse_remote_list_dir_output, remote_list_dir_command
 from deerflow.sandbox.remote_search import parse_remote_search_output, remote_search_command
 from deerflow.sandbox.sandbox import Sandbox, _validate_extra_env
-from deerflow.sandbox.search import GrepMatch, is_user_data_path, path_matches, should_ignore_path_under_root, truncate_line
+from deerflow.sandbox.search import (
+    IGNORE_PATTERNS,
+    USER_DATA_IGNORE_PATTERNS,
+    GrepMatch,
+    is_user_data_path,
+    path_matches,
+    search_uses_content_rules,
+    should_ignore_path_under_root,
+    truncate_line,
+)
 from render.sandbox import SandboxEndedError, SandboxExecExit, SandboxNotFoundError, SandboxNotRunningError
 from render.sandbox.client_sync import SyncSandboxClient
 
@@ -70,6 +80,12 @@ _READ_CHUNK = 1024 * 1024
 _TERMINAL_ERRORS = (SandboxNotFoundError, SandboxEndedError, SandboxNotRunningError)
 # Bound for removing a staging file, which must not hold up the caller.
 _CLEANUP_TIMEOUT = 10.0
+# Bound for the adapter's own scripts (list, search, append, download staging).
+# Their callers pass no timeout, and a stalled one would block a Gateway thread.
+_INTERNAL_TIMEOUT = 120.0
+# Ends the path in a grep record. The NUL that ``grep --null`` prints cannot be
+# used in a filter pattern, so ``tr`` turns it into this.
+_PATH_END = "\x1f"
 
 
 @dataclass(frozen=True)
@@ -156,6 +172,68 @@ def _bounded_events(events: Iterable[Any], deadline_seconds: float) -> Iterator[
         with contextlib.suppress(queue.Empty):
             while True:
                 inbox.get_nowait()
+
+
+def _ere_escape(text: str) -> str:
+    return "".join(f"\\{c}" if c in r"\.[*^$+?(){|" else c for c in text)
+
+
+def _glob_segment_ere(segment: str, char: str) -> str:
+    """Translate one glob path segment to an ERE matching at least the same names.
+
+    The filter runs in the C locale, where one character can be up to four
+    bytes, so ``?`` and ``[...]`` match loosely.
+    """
+    out: list[str] = []
+    i = 0
+    while i < len(segment):
+        c = segment[i]
+        if c == "*":
+            out.append(f"{char}*")
+        elif c == "?":
+            out.append(f"{char}{{1,4}}")
+        elif c == "[" and (end := segment.find("]", i + (3 if segment[i + 1 : i + 2] == "!" else 2))) != -1:
+            out.append(f"{char}{{1,4}}")
+            i = end
+        else:
+            out.append(_ere_escape(c))
+        i += 1
+    return "".join(out)
+
+
+def _filtered_search(search: str, root: str, *, glob: str | None, user_data: bool, path_end: str = "") -> str:
+    """Pipe ``search`` through the glob and ignore filters inside the sandbox.
+
+    The result cap must count only paths the caller can receive; otherwise
+    unrelated files use it up and hide real matches. The filters may let extra
+    paths through but never drop a match, so callers still apply the exact
+    rules. ``path_end`` is the character after the path in each record, if any.
+    The exit status is ``search``'s own, unless a filter fails or is cut off.
+    """
+    char = f"[^/{path_end}]"
+    end = path_end or "$"
+    prefix = _ere_escape(root.rstrip("/"))
+    filters: list[str] = []
+
+    parts = PurePosixPath(glob).parts if glob else ()
+    if glob and parts:
+        if "/" not in glob:
+            relative = f"({char}+/)*{_glob_segment_ere(glob, char)}"
+        else:
+            *parents, last = parts
+            relative = "".join(f"({char}+/)*" if part == "**" else f"{_glob_segment_ere(part, char)}/" for part in parents)
+            relative += f"({char}+/)*{char}+" if last == "**" else _glob_segment_ere(last, char)
+        # A record for the root itself is a single-file search.
+        filters.append(f"-aE {shlex.quote(f'^{prefix}(/+{relative})?{end}')}")
+
+    ignored = USER_DATA_IGNORE_PATTERNS if search_uses_content_rules(glob=glob, user_data=user_data) else IGNORE_PATTERNS
+    # Only literal and "*" names translate exactly; a loose one could drop a match.
+    names = "|".join(_glob_segment_ere(name, char) for name in ignored if "?" not in name and "[" not in name)
+    filters.append(f"-avE {shlex.quote(f'^{prefix}/+({char}+/)*({names})(/|{end})')}")
+
+    pipeline = " | ".join([search, *(f"LC_ALL=C grep {f} 2>/dev/null" for f in filters)])
+    # A filter's status 1 only means that it let nothing through.
+    return f'( {pipeline}; s=("${{PIPESTATUS[@]}}"); for f in "${{s[@]: -{len(filters)}}}"; do [ "$f" -le 1 ] || exit "$f"; done; exit "${{s[0]}}" )'
 
 
 def _iter_file(path: str) -> Iterator[bytes]:
@@ -300,6 +378,13 @@ class RenderSandbox(Sandbox):
 
         return self._call(run)
 
+    def _internal_sh(self, script: str, action: str) -> ExecResult:
+        """Run one of the adapter's own scripts, raising if it does not finish in time."""
+        result = self._sh(script, timeout=_INTERNAL_TIMEOUT)
+        if result.timed_out:
+            raise TimeoutError(errno.ETIMEDOUT, f"{action} did not finish within {_INTERNAL_TIMEOUT:g}s in the sandbox")
+        return result
+
     def _copy_from(self, remote_path: str, local_path: str) -> str:
         return self._call(lambda: self._client.copy_from(self._remote_id, remote_path, local_path))
 
@@ -412,10 +497,10 @@ class RenderSandbox(Sandbox):
             with self._write_lock:
                 try:
                     self._copy_to(local, staged)
-                    result = self._sh(script)
+                    result = self._internal_sh(script, f"append to '{resolved}'")
                 except Exception as e:
-                    # The script may never have run, so its own rm can't be
-                    # relied on. A terminal error took the file with it.
+                    # The script may not have run or finished, so its own rm
+                    # can't be relied on. A terminal error took the file with it.
                     if not self._is_terminal_failure(e):
                         self._remove_staged(staged)
                     raise
@@ -445,15 +530,16 @@ class RenderSandbox(Sandbox):
         quoted = shlex.quote(resolved)
         # The filename reaches the shell only as a quoted operand, so a quote or
         # a "$(...)" in it is data, never syntax.
-        stage = f'[ -f {quoted} ] || {{ printf \'No such file: %s\\n\' {quoted} >&2; exit 3; }}; t=$(mktemp /tmp/.deerflow-dl.XXXXXX) && head -c {limit + 1} -- {quoted} > "$t" && printf %s "$t"'
+        # Named here, not by mktemp, so it can be removed if staging times out.
+        staged = f"/tmp/.deerflow-dl-{uuid.uuid4().hex}"
+        stage = f"[ -f {quoted} ] || {{ printf 'No such file: %s\\n' {quoted} >&2; exit 3; }}; head -c {limit + 1} -- {quoted} > {shlex.quote(staged)}"
         try:
-            result = self._sh(stage)
-        except Exception as e:
-            raise OSError(f"cannot read '{path}' from sandbox: {e}") from e
-        staged = result.stdout_text.strip()
-        if result.exit_code not in (0, None) or not staged:
-            raise OSError(errno.ENOENT, (result.stderr_text or "download staging failed").strip(), path)
-        try:
+            try:
+                result = self._internal_sh(stage, f"download of '{path}'")
+            except Exception as e:
+                raise OSError(f"cannot read '{path}' from sandbox: {e}") from e
+            if result.exit_code not in (0, None):
+                raise OSError(errno.ENOENT, (result.stderr_text or "download staging failed").strip(), path)
             with tempfile.TemporaryDirectory(prefix="deerflow-render-") as tmp:
                 try:
                     written = self._copy_from(staged, os.path.join(tmp, "file"))
@@ -466,7 +552,7 @@ class RenderSandbox(Sandbox):
     def list_dir(self, path: str, max_depth: int = 2) -> list[str]:
         user_data = is_user_data_path(path)
         resolved = self._resolve_path(path)
-        r = self._sh(remote_list_dir_command(resolved, max_depth, user_data=user_data))
+        r = self._internal_sh(remote_list_dir_command(resolved, max_depth, user_data=user_data), f"list_dir under {resolved}")
         return parse_remote_list_dir_output(
             r.stdout_text,
             resolved,
@@ -489,7 +575,8 @@ class RenderSandbox(Sandbox):
         hard_limit = max(max_results * 4, max_results + 50)
         # -H follows a symlinked search root, as list_dir does.
         search = f"find -H {shlex.quote(resolved)} \\( {type_expr} \\) -print 2>/dev/null"
-        r = self._sh(remote_search_command(search, resolved, limit=hard_limit))
+        search = _filtered_search(search, resolved, glob=pattern, user_data=user_data)
+        r = self._internal_sh(remote_search_command(search, resolved, limit=hard_limit), f"glob under {resolved}")
         # A missing root or a failed find must not read as "no files matched".
         output = parse_remote_search_output(r.stdout_text, resolved, tool="find", limit=hard_limit)
 
@@ -529,16 +616,16 @@ class RenderSandbox(Sandbox):
 
         user_data = is_user_data_path(path)
         resolved = self._resolve_path(path)
-        # -H always prints the filename, so a single-file root still parses as
-        # file:line:text. --include and -m are omitted for busybox portability
-        # (custom images); glob scoping and the cap are applied below.
-        flags = ["-r", "-H", "-n", "-I"]
+        # -H always prints the filename, even for a single-file root. --null
+        # ends it unambiguously, because a filename can contain a colon.
+        flags = ["-r", "-H", "-n", "-I", "--null"]
         if not case_sensitive:
             flags.append("-i")
         flags.append("-F" if literal else "-E")
         total_cap = max(max_results * 4, max_results + 50)
-        search = "grep " + " ".join(flags) + f" -e {shlex.quote(pattern)} {shlex.quote(resolved)} 2>/dev/null"
-        r = self._sh(remote_search_command(search, resolved, limit=total_cap))
+        search = "grep " + " ".join(flags) + f" -e {shlex.quote(pattern)} {shlex.quote(resolved)} 2>/dev/null | tr '\\000' '\\037'"
+        search = _filtered_search(search, resolved, glob=glob, user_data=user_data, path_end=_PATH_END)
+        r = self._internal_sh(remote_search_command(search, resolved, limit=total_cap), f"grep under {resolved}")
         output = parse_remote_search_output(r.stdout_text, resolved, tool="grep", limit=total_cap)
 
         root = resolved.rstrip("/") or "/"
@@ -546,7 +633,8 @@ class RenderSandbox(Sandbox):
         matches: list[GrepMatch] = []
         for raw in output.text.split("\n"):
             try:
-                file_path, line_no_str, line_text = raw.split(":", 2)
+                file_path, record = raw.split(_PATH_END, 1)
+                line_no_str, line_text = record.split(":", 1)
                 line_number = int(line_no_str)
             except ValueError:
                 continue

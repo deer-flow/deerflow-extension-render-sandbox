@@ -17,6 +17,7 @@ import httpx2
 import pytest
 from deerflow.sandbox.download import DEFAULT_DOWNLOAD_LIMIT
 from deerflow.sandbox.read_failure import ReadFailureText
+from deerflow.sandbox.search import path_matches, should_ignore_path_under_root
 from fake_render import PROXY_HOST, sse, stdout
 from render import Render
 from render.client.errors import RenderError
@@ -310,6 +311,81 @@ def test_search(box):
     assert {h.path for h in box.grep(ROOT, "a.b")[0]} == {f"{ROOT}/src/app.py", f"{ROOT}/src/notes.txt"}
     assert {h.path for h in box.grep(ROOT, "a.b", literal=True)[0]} == {f"{ROOT}/src/app.py"}
     assert {h.path for h in box.grep(ROOT, "a.b", glob="src/*.txt")[0]} == {f"{ROOT}/src/notes.txt"}
+
+
+def test_unrelated_files_do_not_use_up_the_search_cap(box, api):
+    for directory in ("aaa", "node_modules/pkg", "zzz"):
+        for i in range(60):
+            path = api.path(SBX, f"{ROOT}/{directory}/n{i}.js")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("needle\n")
+    target = f"{ROOT}/mid/src/target.py"
+    box.write_file(target, "needle\n")
+    for pattern in ("target.py", "**/target.py", "mid/**/*.py", "mid/src/t?rget.[p]y", "*/*/*.py"):
+        assert box.glob(ROOT, pattern, max_results=1) == ([target], False), pattern
+        hits, truncated = box.grep(ROOT, "needle", glob=pattern, max_results=1)
+        assert ([h.path for h in hits], truncated) == ([target], False), pattern
+    # Ignored directories do not count either, and real truncation is reported.
+    assert box.glob(ROOT, "node_modules/**/*.js", max_results=1) == ([], False)
+    assert box.grep(ROOT, "needle", glob="*.js", max_results=1)[1] is True
+    # An ignored name hides nothing when it is the search root itself.
+    assert len(box.glob(f"{ROOT}/node_modules", "*.js")[0]) == 60
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    ["*", "**", "**/*", "a/**", "**/b/*", "a/*/c.txt", "?.txt", "é*", "[!a]*.txt", "[x", "a+(b).txt", "./a/x.txt", "*.log", "logs/*", "**/.env"],
+)
+def test_sandbox_filter_never_drops_a_match(box, pattern):
+    """Compare with DeerFlow's own matcher applied to the whole tree."""
+    names = ["x.txt", "é.txt", "[x", "a+(b).txt", "a/x.txt", "a/b/c.txt", "a/b/d/c.txt", "logs/y.log", ".env", "build/x.txt", "a/$x|y.txt"]
+    for name in names:
+        box.write_file(f"{ROOT}/{name}", "needle\n")
+    expected = {f"{ROOT}/{n}" for n in names if path_matches(pattern, n) and not should_ignore_path_under_root(f"{ROOT}/{n}", ROOT, glob=pattern, user_data=True)}
+    assert set(box.glob(ROOT, pattern)[0]) == expected
+    assert {h.path for h in box.grep(ROOT, "needle", glob=pattern)[0]} == expected
+
+
+@pytest.mark.parametrize("name", ["report:2026.txt", "report:7:x.txt"])
+def test_grep_keeps_colons_in_filenames(box, name):
+    path = f"{ROOT}/outputs/{name}"
+    box.write_file(path, "a\nkey: value\n")
+    for root in (ROOT, path):
+        assert [(h.path, h.line_number, h.line) for h in box.grep(root, "key", glob="*.txt")[0]] == [(path, 2, "key: value")]
+
+
+@pytest.mark.parametrize(
+    "op",
+    [
+        lambda b: b.list_dir(ROOT),
+        lambda b: b.glob(ROOT, "*"),
+        lambda b: b.grep(ROOT, "x"),
+        lambda b: b.download_file(f"{ROOT}/f"),
+        lambda b: b.write_file(f"{ROOT}/f", "x", append=True),
+    ],
+    ids=["list_dir", "glob", "grep", "download", "append"],
+)
+def test_stalled_internal_script_times_out(box, api, short_watchdog, monkeypatch, op):
+    monkeypatch.setattr(sandbox_module, "_INTERNAL_TIMEOUT", 0.1)
+    release = threading.Event()
+    stalled = []
+
+    def stall_first(command):
+        if stalled:  # The cleanup command still works.
+            yield from api._run(SBX, command)
+            return
+        stalled.append(command)
+        release.wait(10)
+
+    api.exec_body = stall_first
+    started = time.monotonic()
+    try:
+        with pytest.raises(OSError, match="did not finish"):
+            op(box)
+    finally:
+        release.set()
+    assert time.monotonic() - started < 5
+    assert api.staged(SBX) == []
 
 
 @pytest.mark.parametrize("op", [lambda b, p: b.glob(p, "*"), lambda b, p: b.grep(p, "x")])
