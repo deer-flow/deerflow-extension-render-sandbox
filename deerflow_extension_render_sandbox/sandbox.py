@@ -201,6 +201,26 @@ def _glob_segment_ere(segment: str, char: str) -> str:
     return "".join(out)
 
 
+_PYTHON_REGEX_TOKEN = re.compile(r"\\.|\[\^?\]?(?:\\.|[^\]\\])*\]|\{,(?=\d*\})", re.DOTALL)
+
+
+def _pcre_pattern(pattern: str) -> str:
+    """Rewrite the syntax that Python and ``grep -P`` both accept but read differently.
+
+    PCRE takes ``{,n}`` literally and gives ``[[:alpha:]]`` a special meaning.
+    """
+
+    def rewrite(token: re.Match[str]) -> str:
+        text = token[0]
+        if text == "{,":
+            return "{0,"
+        if text[0] == "[":
+            return "[" + re.sub(r"\\.|\[", lambda m: r"\[" if m[0] == "[" else m[0], text[1:], flags=re.DOTALL)
+        return text
+
+    return _PYTHON_REGEX_TOKEN.sub(rewrite, pattern)
+
+
 def _filtered_search(search: str, root: str, *, glob: str | None, user_data: bool, path_end: str = "") -> str:
     """Pipe ``search`` through the glob and ignore filters inside the sandbox.
 
@@ -215,14 +235,17 @@ def _filtered_search(search: str, root: str, *, glob: str | None, user_data: boo
     prefix = _ere_escape(root.rstrip("/"))
     filters: list[str] = []
 
-    parts = PurePosixPath(glob).parts if glob else ()
+    parts = list(PurePosixPath(glob).parts) if glob else []
     if glob and parts:
         if "/" not in glob:
             relative = f"({char}+/)*{_glob_segment_ere(glob, char)}"
         else:
-            *parents, last = parts
-            relative = "".join(f"({char}+/)*" if part == "**" else f"{_glob_segment_ere(part, char)}/" for part in parents)
-            relative += f"({char}+/)*{char}+" if last == "**" else _glob_segment_ere(last, char)
+            # A trailing "**" also matches nothing, so "a/**" includes "a".
+            tail = f"(/{char}+)*" if parts[-1] == "**" else ""
+            while parts and parts[-1] == "**":
+                parts.pop()
+            last = _glob_segment_ere(parts.pop(), char) if parts else f"{char}+"
+            relative = "".join(f"({char}+/)*" if part == "**" else f"{_glob_segment_ere(part, char)}/" for part in parts) + last + tail
         # A record for the root itself is a single-file search.
         filters.append(f"-aE {shlex.quote(f'^{prefix}(/+{relative})?{end}')}")
 
@@ -601,6 +624,12 @@ class RenderSandbox(Sandbox):
                     return matches[:max_results], True
         return matches, output.truncated
 
+    def _check_grep_pattern(self, pattern: str) -> None:
+        """Raise ``re.error`` if the sandbox's grep rejects a pattern Python accepts."""
+        check = self._internal_sh(f"grep -P -e {shlex.quote(pattern)} </dev/null", "grep pattern check")
+        if check.exit_code == 2:
+            raise re.error(f"not supported by grep -P in the sandbox: {check.stderr_text.strip()}")
+
     def grep(
         self,
         path: str,
@@ -613,6 +642,8 @@ class RenderSandbox(Sandbox):
     ) -> tuple[list[GrepMatch], bool]:
         if not literal:
             re.compile(pattern, 0 if case_sensitive else re.IGNORECASE)
+            # DeerFlow's patterns are Python regexes. -E would read "\d" as "d".
+            pattern = _pcre_pattern(pattern)
 
         user_data = is_user_data_path(path)
         resolved = self._resolve_path(path)
@@ -621,12 +652,20 @@ class RenderSandbox(Sandbox):
         flags = ["-r", "-H", "-n", "-I", "--null"]
         if not case_sensitive:
             flags.append("-i")
-        flags.append("-F" if literal else "-E")
+        flags.append("-F" if literal else "-P")
         total_cap = max(max_results * 4, max_results + 50)
         search = "grep " + " ".join(flags) + f" -e {shlex.quote(pattern)} {shlex.quote(resolved)} 2>/dev/null | tr '\\000' '\\037'"
         search = _filtered_search(search, resolved, glob=glob, user_data=user_data, path_end=_PATH_END)
         r = self._internal_sh(remote_search_command(search, resolved, limit=total_cap), f"grep under {resolved}")
-        output = parse_remote_search_output(r.stdout_text, resolved, tool="grep", limit=total_cap)
+        try:
+            output = parse_remote_search_output(r.stdout_text, resolved, tool="grep", limit=total_cap)
+        except FileNotFoundError:
+            raise
+        except OSError:
+            # grep exits 2 for both an unreadable file and a pattern it rejects.
+            if not literal:
+                self._check_grep_pattern(pattern)
+            raise
 
         root = resolved.rstrip("/") or "/"
         root_prefix = root if root == "/" else f"{root}/"

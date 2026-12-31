@@ -34,5 +34,7 @@ def test_real_sandbox(make_provider):
     box.write_file(f"{ROOT}/outputs/report:2026.md", "needle\n")
     assert box.glob(ROOT, "**/*.md", max_results=1) == ([f"{ROOT}/outputs/report:2026.md"], False)
     assert [(m.path, m.line_number) for m in box.grep(ROOT, "needle", glob="*.md", max_results=1)[0]] == [(f"{ROOT}/outputs/report:2026.md", 1)]
+    box.write_file(f"{ROOT}/workspace/digits.txt", "ddd\n123\n")
+    assert [m.line for m in box.grep(f"{ROOT}/workspace/digits.txt", r"^\d+$")[0]] == ["123"]
     provider.release(sid)
     assert provider.acquire("live-thread", user_id="live-user") == sid

@@ -62,7 +62,11 @@ because they may not be idempotent. Commands that DeerFlow runs without a
 timeout have no such bound. The adapter's own scripts, such as searches and
 download staging, fail after 120 seconds.
 
-**Custom images.** An image needs bash, coreutils, `find` and GNU grep.
+**Custom images.** An image needs bash, coreutils, `find` and GNU grep
+with `-P` support.
+
+**Regex search.** `grep` patterns run as Perl-compatible regexes. A Python-only
+construct that `grep -P` rejects returns an invalid-pattern error.
 
 **Files.** Downloads are capped inside the sandbox before they are copied out.
 Appends are concatenated inside the sandbox.

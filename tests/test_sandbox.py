@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import errno
 import os
+import re
 import tempfile
 import threading
 import time
+import warnings
 
 import httpx2
 import pytest
@@ -334,7 +336,7 @@ def test_unrelated_files_do_not_use_up_the_search_cap(box, api):
 
 @pytest.mark.parametrize(
     "pattern",
-    ["*", "**", "**/*", "a/**", "**/b/*", "a/*/c.txt", "?.txt", "é*", "[!a]*.txt", "[x", "a+(b).txt", "./a/x.txt", "*.log", "logs/*", "**/.env"],
+    ["*", "**", "**/*", "a/**", "**/b/*", "a/*/c.txt", "?.txt", "é*", "[!a]*.txt", "[x", "a+(b).txt", "./a/x.txt", "*.log", "logs/*", "**/.env", "x.txt/**", "**/x.txt/**", "x.txt/**/**", "**/**"],
 )
 def test_sandbox_filter_never_drops_a_match(box, pattern):
     """Compare with DeerFlow's own matcher applied to the whole tree."""
@@ -344,6 +346,25 @@ def test_sandbox_filter_never_drops_a_match(box, pattern):
     expected = {f"{ROOT}/{n}" for n in names if path_matches(pattern, n) and not should_ignore_path_under_root(f"{ROOT}/{n}", ROOT, glob=pattern, user_data=True)}
     assert set(box.glob(ROOT, pattern)[0]) == expected
     assert {h.path for h in box.grep(ROOT, "needle", glob=pattern)[0]} == expected
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [r"^\d+$", r"\bfoo\b", r"a+?b", r"(?:x|y)z", r"foo(?=bar)", r"(?P<c>.)(?P=c)", r"^a{,2}$", r"^[[:alpha:]]+$", r"[]x]", r"\[\{,", r"\s\S\w", r"it's"],
+)
+def test_grep_reads_patterns_as_python_does(box, pattern):
+    lines = ["ddd", "123", "foo", "foobar", "aab", "xz", "a", "aaa", "a{,2}", "lah:", "]", "[{,", "q rs", "it's"]
+    box.write_file(f"{ROOT}/lines.txt", "\n".join(lines) + "\n")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FutureWarning)  # "[[" may change meaning.
+        expected = [line for line in lines if re.search(pattern, line, re.IGNORECASE)]
+        assert [h.line for h in box.grep(ROOT, pattern)[0]] == expected
+
+
+def test_pattern_the_sandbox_grep_rejects_is_a_regex_error(box):
+    box.write_file(f"{ROOT}/f.txt", "x\n")
+    with pytest.raises(re.error, match="grep -P"):
+        box.grep(ROOT, r"\u0041")
 
 
 @pytest.mark.parametrize("name", ["report:2026.txt", "report:7:x.txt"])
